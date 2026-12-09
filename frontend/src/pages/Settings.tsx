@@ -14,7 +14,16 @@ const HELP: Record<string, string> = {
   max_exposure_pct: "gross notional of open positions, % of that market's equity",
   max_correlated_exposure_pct: "notional of highly correlated positions, % of spot+futures equity",
   max_position_pct: "max single-position notional, % of that market's equity",
-  paper_research_mode: "lets UNPROMOTED strategies forward-test in PAPER only; never applies to testnet/live",
+  paper_research_mode: "also lets UNVALIDATED strategies trade in PAPER on the scanner timeframes; never applies to testnet/live",
+  research_interval_hours: "hours between scheduled walk-forward research runs",
+  symbols: "research universe; empty = the scanner's spot + futures symbols",
+  max_deployments: "most deployments active at once; the statistically strongest are kept",
+  incubation_min_trades: "forward trades a candidate needs (paper only) before promotion",
+  incubation_days: "minimum days of paper forward testing before promotion",
+  kill_dd_multiple: "retire when forward or actual drawdown exceeds this × the worst research drawdown",
+  cooldown_days: "a retired deployment cannot return before this many days",
+  monitor_interval_minutes: "how often forward results and the kill switch are evaluated",
+  workers: "research processes; 0 = number of CPUs − 1",
   entry_order_type: "market: taker entry · limit: resting entry with expiry/repricing",
   post_only: "limit entries never take liquidity (LIMIT_MAKER / GTX)",
   max_chase_bps: "repricing never moves the limit further than this from the signal price",
@@ -176,10 +185,18 @@ export function Settings({ snap, toast }: { snap: Snapshot; toast: (m: string, e
         <Panel title="Fees & paper simulation" accent="var(--purple)"><ConfigForm section="fees" value={cfg.fees} onSaved={load} toast={toast} />
           <div className="note" style={{ marginTop: 8 }}>Defaults are Binance base-tier taker/maker rates. Exchange modes record the actual commissions reported by Binance.</div></Panel>
       </div>
+      <Panel title="Autopilot · automated research & deployment" accent="var(--purple)">
+        <ConfigForm section="autopilot" value={cfg.autopilot} onSaved={load} toast={toast} />
+        <div className="note" style={{ marginTop: 8 }}>The autopilot chooses strategy, timeframe, market and parameters itself.
+          Research timeframes: 15m, 1h, 4h, 1d. Markets: spot, futures (each must also be enabled in the scanner). The promotion criteria are fixed in code
+          and cannot be loosened here. <b>Off</b> means no scheduled research, no new deployments and no promotions (a manual run only reports). Existing deployments keep trading under the kill switch;
+          disable a strategy on the Strategies page to stop it.</div>
+      </Panel>
       <Panel title="Scanner: pairs, timeframes, frequency" accent="var(--cyan)">
         <ConfigForm section="scanner" value={cfg.scanner} onSaved={load} toast={toast} />
-        <div className="note" style={{ marginTop: 8 }}>Timeframes: 1m, 5m, 15m, 1h, 4h, 1d. Entry timeframes generate signals; confirm timeframes adjust scores by trend alignment.
-          Only USDT-quoted pairs are supported.</div>
+        <div className="note" style={{ marginTop: 8 }}>Pairs and markets apply to everything; only USDT-quoted pairs are supported.
+          The timeframes and confirm_timeframes below apply only to paper research mode. Autopilot deployments trade their own validated timeframe,
+          confirmed by the next higher timeframes exactly as in research.</div>
       </Panel>
 
       <div className="grid-2">

@@ -1,10 +1,16 @@
 """AGENT 1 - SCANNER.
 
-Continuously scans the configured Spot and USDⓈ-M Futures pairs on the
-configured entry timeframes, using higher timeframes for trend confirmation.
-Runs every enabled strategy on CLOSED candles and ranks resulting signals.
-It never invents opportunities: if no strategy's conditions are met, the
-cycle ends with explicit no-trade decisions.
+Scans the Spot and USDⓈ-M Futures pairs that the AUTOPILOT has deployed
+strategies on. Each deployment carries its own validated strategy,
+timeframe, market, parameters and symbol universe, and the scanner applies
+exactly the higher-timeframe confirmation rule the walk-forward research
+used. Testnet and live trade PROMOTED deployments only; paper also trades
+CANDIDATES (their forward test) and, with paper_research_mode, every enabled
+strategy on the configured research timeframes.
+
+Strategies run on CLOSED candles only. The scanner never invents
+opportunities: if no strategy's conditions are met, the cycle ends with
+explicit no-trade decisions.
 """
 from __future__ import annotations
 
@@ -14,34 +20,89 @@ from collections import Counter
 
 from ..config_store import ConfigStore
 from ..market.data import TF_SECONDS, MarketData
+from ..research.walkforward import confirm_timeframes
 from ..strategy import indicators as ind
-from ..strategy.strategies import evaluate
+from ..strategy.strategies import STRATEGIES, NoTrade, evaluate
 from .base import Agent
+
+# Candles fetched for deployments: enough history for EMA200 / ADX / ATR to
+# converge to the values the walk-forward research computed (Binance max 1000).
+DEEP_KLINES = 999
 
 
 class ScannerAgent(Agent):
     name = "scanner"
     title = "SCANNER"
 
-    def __init__(self, logger, md: MarketData, cfg: ConfigStore, mode_fn=None):
+    def __init__(self, logger, md: MarketData, cfg: ConfigStore, mode_fn=None, deployments_fn=None):
         super().__init__(logger)
         self.md, self.cfg, self.mode_fn = md, cfg, mode_fn
+        self.deployments_fn = deployments_fn   # mode -> deployments allowed to trade in that mode
         self.metrics = {"cycles": 0, "signals": 0, "no_trade": 0, "markets_scanned": 0, "last_cycle_ms": 0}
         self.board: dict[str, dict] = {}   # per market:symbol summary for the watchlist
         self.no_trade_reasons: Counter = Counter()
         self._seen: set[str] = set()
 
-    async def _scan_one(self, market: str, symbol: str, tf: str, sem: asyncio.Semaphore) -> list[dict]:
-        sc = self.cfg.scanner
-        enabled = self.tradable()
+    def _mode(self) -> str:
+        return self.mode_fn() if self.mode_fn else "paper"
+
+    def plan(self) -> list[dict]:
+        """Scan jobs for the current mode: one per (market, symbol, timeframe,
+        confirmation timeframes), each with the strategies and parameters to run."""
+        mode, sc = self._mode(), self.cfg.scanner
+        jobs: dict[tuple, dict] = {}
+        covered: set[tuple] = set()
+
+        def job(market, sym, tf, confirm):
+            return jobs.setdefault((market, sym, tf, tuple(confirm)), {
+                "market": market, "symbol": sym, "tf": tf, "confirm": list(confirm), "strategies": {},
+                "deployments": {}})
+
+        for d in (self.deployments_fn(mode) if self.deployments_fn else []):
+            st = self.cfg.strategies.get(d["strategy"])
+            if not st or not st.enabled or d["strategy"] not in STRATEGIES or d["market"] not in sc.markets:
+                continue
+            covered.add((d["strategy"], d["timeframe"], d["market"]))
+            for sym in d["symbols"]:
+                if sym not in self.md.rules[d["market"]]:
+                    continue  # not listed on this market (or rules not loaded yet)
+                j = job(d["market"], sym, d["timeframe"], confirm_timeframes(d["timeframe"]))
+                j["strategies"][d["strategy"]] = d["params"]
+                j["deployments"][d["strategy"]] = {"id": d["id"], "status": d["status"]}
+        if mode == "paper" and self.cfg.automation.paper_research_mode:
+            research = {n: s.params for n, s in self.cfg.strategies.items() if s.enabled and n in STRATEGIES}
+            for market in sc.markets:
+                for sym in (sc.spot_symbols if market == "spot" else sc.futures_symbols):
+                    if sym not in self.md.rules[market]:
+                        continue
+                    for tf in sc.timeframes:
+                        strats = {n: p for n, p in research.items() if (n, tf, market) not in covered}
+                        if strats:
+                            confirm = [x for x in sc.confirm_timeframes if TF_SECONDS[x] > TF_SECONDS[tf]]
+                            j = job(market, sym, tf, confirm)
+                            for n, p in strats.items():
+                                j["strategies"].setdefault(n, p)
+        return list(jobs.values())
+
+    def tradable(self) -> dict[str, dict]:
+        """Strategy -> parameters of everything allowed to trade in the current mode."""
+        out: dict[str, dict] = {}
+        for j in self.plan():
+            for n, p in j["strategies"].items():
+                out.setdefault(n, p)
+        return out
+
+    async def _scan_one(self, j: dict, sem: asyncio.Semaphore) -> list[dict]:
+        market, symbol, tf = j["market"], j["symbol"], j["tf"]
+        deep = bool(j["deployments"])
         async with sem:
-            c = await self.md.klines(market, symbol, tf, 300)
+            c = await self.md.klines(market, symbol, tf, DEEP_KLINES if deep else 300)
             htf = {}
             # Confirmation only from timeframes ABOVE the entry timeframe (mirrors research).
-            for ctf in [x for x in sc.confirm_timeframes if TF_SECONDS[x] > TF_SECONDS[tf]]:
-                hc = await self.md.klines(market, symbol, ctf, 250)
+            for ctf in j["confirm"]:
+                hc = await self.md.klines(market, symbol, ctf, DEEP_KLINES if deep else 250)
                 htf[ctf] = ind.trend_direction(hc.close)
-        sigs, nots = evaluate(c, enabled, htf, allow_short=(market == "futures"))
+        sigs, nots = evaluate(c, j["strategies"], htf, allow_short=(market == "futures"))
         # A signal is only actionable shortly after its candle closed. After a
         # restart (or a slow cycle) the last closed candle can be old and the
         # market far from its close price, so such signals are discarded.
@@ -49,21 +110,13 @@ class ScannerAgent(Agent):
             age = time.time() - c.close_time[-1] / 1000
             max_age = min(max(120.0, 2.0 * self.cfg.scanner.interval_seconds), TF_SECONDS[tf] * 0.5)
             if sigs and age > max_age:
-                from ..strategy.strategies import NoTrade
                 nots += [NoTrade(sg.strategy, f"stale signal: candle closed {age:.0f}s ago (max {max_age:.0f}s)") for sg in sigs]
                 self.bump("stale_signals_dropped", len(sigs))
                 sigs = []
-        mode = self.mode_fn() if self.mode_fn else "paper"
-        if not (mode == "paper" and self.cfg.automation.paper_research_mode):
-            kept = []
-            for sg in sigs:  # promoted strategies trade only where they were validated
-                pr = self.cfg.strategies[sg.strategy].promotion or {}
-                if tf in pr.get("timeframes", []) and market in pr.get("markets", []):
-                    kept.append(sg)
-                else:
-                    from ..strategy.strategies import NoTrade
-                    nots.append(NoTrade(sg.strategy, f"not validated for {market} {tf}"))
-            sigs = kept
+        for sg in sigs:
+            dep = j["deployments"].get(sg.strategy)
+            sg.reasons.append(f"autopilot {dep['status']} deployment {dep['id']}" if dep else
+                              "paper research mode (not validated)")
         for n in nots:
             self.no_trade_reasons[f"{n.strategy}: {n.reason.split('(')[0].strip()}"] += 1
         self.metrics["no_trade"] += len(nots)
@@ -81,39 +134,24 @@ class ScannerAgent(Agent):
                         "candle_open": int(c.open_time[-1])})
         return out
 
-    def tradable(self) -> dict[str, dict]:
-        """Strategies allowed to generate trades in the current mode.
-
-        Testnet/live: enabled AND promoted by walk-forward validation.
-        Paper: the same, unless paper_research_mode is on, in which case
-        enabled-but-unpromoted strategies may forward-test on paper only."""
-        mode = self.mode_fn() if self.mode_fn else "paper"
-        research = mode == "paper" and self.cfg.automation.paper_research_mode
-        return {n: s.params for n, s in self.cfg.strategies.items() if s.enabled and (s.promoted or research)}
-
     async def scan(self) -> list[dict]:
         sc = self.cfg.scanner
-        jobs = []
-        sem = asyncio.Semaphore(4)
-        for market in sc.markets:
-            syms = sc.spot_symbols if market == "spot" else sc.futures_symbols
-            for sym in syms:
-                if sym not in self.md.rules[market]:
-                    continue  # not listed on this market (or rules not loaded yet)
-                for tf in sc.timeframes:
-                    jobs.append((market, sym, tf))
-        if not self.tradable():
-            self.done("No tradable strategies (none promoted)", activity="Idle: no promoted strategies")
-            self.log("scan_skipped", "No strategy is both enabled and promoted for this mode; nothing to scan",
+        jobs = self.plan()
+        if not jobs:
+            self.done("No deployed strategies for this mode", activity="Idle: autopilot has nothing deployed")
+            self.log("scan_skipped", f"No autopilot deployment may trade in {self._mode().upper()} mode "
+                     "(none has passed validation"
+                     + (" and incubation" if self._mode() != "paper" else "") + "); nothing to scan",
                      level="warning")
             return []
         self.busy(f"Scanning {len(jobs)} market/timeframe combinations")
         t0 = time.time()
-        results = await asyncio.gather(*(self._scan_one(m, s, tf, sem) for m, s, tf in jobs), return_exceptions=True)
+        sem = asyncio.Semaphore(4)
+        results = await asyncio.gather(*(self._scan_one(j, sem) for j in jobs), return_exceptions=True)
         cands, failures = [], []
-        for job, r in zip(jobs, results):
+        for j, r in zip(jobs, results):
             if isinstance(r, Exception):
-                failures.append(f"{job[0]}:{job[1]}:{job[2]} {r}")
+                failures.append(f"{j['market']}:{j['symbol']}:{j['tf']} {r}")
             else:
                 cands.extend(r)
         cands = [c for c in cands if c["signal"].score >= sc.min_score]

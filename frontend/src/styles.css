@@ -77,7 +77,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .nav { display: flex; gap: 2px; margin-left: 8px; }
 .nav button {
   background: none; border: 1px solid transparent; color: var(--muted); padding: 6px 10px; border-radius: 5px;
-  font: 600 10.5px var(--mono); letter-spacing: .1em; cursor: pointer; text-transform: uppercase;
+  font: 600 10.5px var(--mono); letter-spacing: .1em; cursor: pointer; text-transform: uppercase; white-space: nowrap;
 }
 .nav button:hover { color: var(--text); background: var(--panel2); }
 .nav button.active { color: var(--cyan); border-color: rgba(33,230,255,.35); background: var(--cyan-d); }
@@ -94,6 +94,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .pill.paper { color: var(--cyan); border-color: rgba(33,230,255,.4); background: var(--cyan-d); }
 .pill.testnet { color: var(--orange); border-color: rgba(255,154,61,.45); background: rgba(255,154,61,.1); }
 .pill.live { color: #fff; border-color: var(--red); background: var(--red); box-shadow: 0 0 16px rgba(255,71,102,.6); animation: blink 1.4s infinite; }
+.nav-badge {
+  display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 999px; font: 700 9px var(--mono); line-height: 14px;
+  letter-spacing: .04em; vertical-align: 1px; border: 1px solid rgba(168,117,255,.45); color: var(--purple); background: rgba(168,117,255,.1);
+}
+.nav-badge.busy { animation: pulse 1.2s infinite; }
+.nav-badge.ok { color: var(--green); border-color: rgba(22,224,138,.4); background: var(--green-d); }
+.nav-badge.inc { color: var(--orange); border-color: rgba(255,154,61,.45); background: rgba(255,154,61,.1); }
+.nav-badge.warn { color: var(--red); border-color: rgba(255,71,102,.5); background: var(--red-d); }
+.nav-badge.off, .nav-badge.none { color: var(--muted); border-color: var(--line2); background: var(--panel2); }
 @keyframes pulse { 50% { opacity: .35; } }
 @keyframes blink { 50% { box-shadow: 0 0 2px rgba(255,71,102,.2); } }
 

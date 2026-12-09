@@ -14,8 +14,8 @@ Nothing was tuned to make numbers look better. The promotion criteria were writt
 ## Bottom line
 
 **No strategy qualifies for automated trading.** All five stay available for research but are disabled for testnet and live trading. The system enforces this:
-* Testnet and live trading only use strategies that walk-forward validation has promoted.
-* Promotion can only be set by `python -m grokbot.research --apply`, never from the UI or API.
+* Testnet and live trading only use deployments (strategy × timeframe × market) that walk-forward validation and incubation have promoted.
+* Since 2026-12-09 the **autopilot** (`AUTOPILOT.md`) re-runs this study automatically every 24 h. It covers 4 timeframes (now including 1d), both markets and the scanner's full symbol list, and deploys only what passes. Promotion can never be set from the UI or API.
 
 The closest candidate is **volatility on 4h, futures costs**:
 
@@ -85,6 +85,7 @@ It was **rejected on drawdown**. Its result is also concentrated: 31.5R of its 4
 
 * The walk-forward framework (`grokbot/research/`) with fixed promotion criteria, regime and volatility attribution, cost-drag and parameter-stability reports, and a symbol-concentration check.
 * The scanner trades only strategies that are **enabled and promoted**, and only on the timeframes and markets they were validated for.
+  * Superseded by the autopilot (`AUTOPILOT.md`): deployments are now chosen per strategy × timeframe × market, each with its own walk-forward parameters.
   * `paper_research_mode` (off by default) lets unpromoted strategies forward-test in **paper only**. It was turned on for this phase's paper session.
 * Fixes: `rsi_len`, confirmation-timeframe alignment, and the exact liquidation formula.
 

@@ -123,6 +123,7 @@ def build(e) -> dict:
             "last_cycle": e.orch.last_cycle, "loop_errors": e.orch.loop_errors,
             "total_trades": total_trades, "auto_approve": e.cfg.automation.auto_approve,
         },
+        "autopilot": e.autopilot.summary(),
         "portfolio": summary,
         "performance": {"wins": wins, "losses": len(closed) - wins, "closed": len(closed),
                         "win_rate": wins / len(closed) * 100 if closed else None,

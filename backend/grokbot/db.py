@@ -110,6 +110,22 @@ CREATE TABLE IF NOT EXISTS live_auth_log (
 CREATE TABLE IF NOT EXISTS backtests (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, params TEXT NOT NULL,
     result TEXT NOT NULL);
+
+-- Autopilot: what may trade. One row per strategy x timeframe x market,
+-- written ONLY by walk-forward validation (never by the API/UI).
+-- status: candidate (paper only) | promoted (paper, testnet, live) | retired
+CREATE TABLE IF NOT EXISTS deployments (
+    id TEXT PRIMARY KEY, strategy TEXT NOT NULL, timeframe TEXT NOT NULL,
+    market TEXT NOT NULL, status TEXT NOT NULL, params TEXT NOT NULL,
+    params_since REAL NOT NULL, symbols TEXT NOT NULL, evidence TEXT NOT NULL,
+    forward TEXT, actual TEXT, candidate_since REAL, promoted_at REAL,
+    retired_at REAL, reason TEXT, fail_streak INTEGER NOT NULL DEFAULT 0,
+    history TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_deployments_status ON deployments(status);
+
+CREATE TABLE IF NOT EXISTS research_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, started_at REAL NOT NULL, finished_at REAL,
+    trigger TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, error TEXT);
 """
 
 

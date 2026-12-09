@@ -95,7 +95,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, s
     async def lifespan(app: FastAPI):
         app.state.engine = engine or Engine(settings)
         if start_engine:
-            await app.state.engine.orch.start()
+            await app.state.engine.orch.start(autopilot=True)
             app.state.engine.equity.update(app.state.engine.state.mode, "startup")
         yield
         if start_engine:
@@ -300,7 +300,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, s
         e = E(request)
         c = await e.md.klines(market, symbol, tf, limit)
         return {"symbol": symbol, "market": market, "tf": tf, "candles": [
-            [int(c.open_time[i] / 1000), c.open[i], c.high[i], c.low[i], c.close[i], c.volume[i]] for i in range(len(c))]}
+            [int(c.open_time[i] / 1000), c.open[i], c.high[i], c.low[i], c.close[i], c.volume[i]]
+            for i in range(max(0, len(c) - limit), len(c))]}
 
     # ----------------------------------------------------------- config
     @app.get("/api/config")
@@ -515,7 +516,28 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, s
     @app.get("/api/strategies")
     async def strategies(request: Request):
         e = E(request)
-        return {n: {"info": STRATEGY_INFO[n], **e.cfg.strategies[n].model_dump()} for n in STRATEGIES}
+        deps = e.autopilot.store.all(("candidate", "promoted"))
+        out = {}
+        for n in STRATEGIES:
+            mine = [{k: d[k] for k in ("id", "timeframe", "market", "status", "params")} for d in deps
+                    if d["strategy"] == n]
+            out[n] = {"info": STRATEGY_INFO[n], **e.cfg.strategies[n].model_dump(),
+                      # promotion is decided per strategy x timeframe x market by the autopilot
+                      "promoted": any(d["status"] == "promoted" for d in mine), "deployments": mine}
+        return out
+
+    # ----------------------------------------------------------- autopilot
+    @app.get("/api/autopilot")
+    async def autopilot_status(request: Request):
+        return snapshot._clean(E(request).autopilot.status())
+
+    @app.post("/api/autopilot/run")
+    async def autopilot_run(request: Request):
+        e = E(request)
+        if not e.autopilot.request_run("operator"):
+            raise HTTPException(409, "a research run is already running or queued")
+        e.state.audit("operator", "autopilot_run_requested", {})
+        return {"ok": True}
 
     @app.post("/api/backtest")
     async def backtest(body: BacktestBody, request: Request):
@@ -545,16 +567,17 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, s
         e = E(request)
         path = e.settings.data_dir / "walkforward.json"
         if not path.exists():
-            return {"available": False, "how": "run: python -m grokbot.research --apply"}
+            return {"available": False, "how": "the autopilot runs it automatically (or: python -m grokbot.research)"}
         d = json.loads(path.read_text(encoding="utf-8"))
         rows = []
         for r in d["results"]:
             rows.append({k: r.get(k) for k in ("strategy", "timeframe", "scenario", "oos", "checks", "promote",
-                                                 "positive_folds", "positive_symbols", "breakeven_win_rate",
-                                                 "concentration", "oos_by_regime", "oos_by_direction", "latest_params")})
+                                                 "positive_folds", "positive_symbols", "positive_symbols_required",
+                                                 "n_symbols", "breakeven_win_rate", "concentration", "oos_by_regime",
+                                                 "oos_by_direction", "latest_params", "deploy_params")})
         return {"available": True, "generated": d["generated"], "criteria": d["promotion_criteria"], "rows": rows,
-                "strategies": {n: {"promoted": c.promoted, "promotion": c.promotion, "enabled": c.enabled}
-                               for n, c in e.cfg.strategies.items()},
+                "symbols": d.get("symbols", []), "source": d.get("source", "cli"),
+                "deployments": [{k: x[k] for k in ("id", "status")} for x in e.autopilot.store.all()],
                 "paper_research_mode": e.cfg.automation.paper_research_mode}
 
     @app.get("/api/backtests")

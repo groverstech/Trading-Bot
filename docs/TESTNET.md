@@ -114,7 +114,7 @@ Then:
 1. Store the test keys in **Settings → API credentials** and click **Verify**.
 2. Set **Mode → testnet**.
 
-Only *promoted* strategies trade on testnet, and none are promoted today, so the scanner will not place trades. Use step 5 for order lifecycles. Stop the terminal with Ctrl-C and run `python -m grokbot.session_end --mode testnet --policy report` to see the remaining exposure.
+Only *promoted* autopilot deployments trade on testnet (`AUTOPILOT.md`), and none are promoted today, so the scanner will not place trades. Use step 5 for order lifecycles. Stop the terminal with Ctrl-C and run `python -m grokbot.session_end --mode testnet --policy report` to see the remaining exposure.
 
 ## 4. If something is left open
 

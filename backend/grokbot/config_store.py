@@ -25,6 +25,16 @@ DEFAULT_SYMBOLS = [
 TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"]
 
 
+def clean_symbols(v: list[str]) -> list[str]:
+    out = []
+    for s in v:
+        s = s.strip().upper()
+        if not s.isalnum() or not s.endswith("USDT"):
+            raise ValueError(f"invalid symbol {s!r}: only USDT-quoted pairs are supported")
+        out.append(s)
+    return out
+
+
 class CapitalCfg(Strict):
     starting_inr: float = Field(50_000, gt=0)
     spot_pct: float = Field(40, ge=0, le=100)
@@ -116,7 +126,9 @@ class ExecutionCfg(Strict):
 
 class StrategyCfg(Strict):
     enabled: bool = True
-    # Set ONLY by walk-forward validation. Testnet/live trade promoted strategies only.
+    # Legacy pre-autopilot fields: no longer read (autopilot deployments decide what may
+    # trade, per strategy x timeframe x market). Kept so stored configurations still load;
+    # the operator still cannot set them.
     promoted: bool = False
     promotion: dict = {}
     params: dict[str, float] = {}
@@ -137,8 +149,10 @@ class ScannerCfg(Strict):
     markets: list[Literal["spot", "futures"]] = ["spot", "futures"]
     spot_symbols: list[str] = DEFAULT_SYMBOLS
     futures_symbols: list[str] = DEFAULT_SYMBOLS
-    timeframes: list[str] = ["15m"]
-    confirm_timeframes: list[str] = ["1h", "4h"]
+    # Entry/confirmation timeframes for PAPER research mode only. Autopilot
+    # deployments carry their own validated timeframe and confirmation rule.
+    timeframes: list[str] = ["4h"]
+    confirm_timeframes: list[str] = ["1d"]
     min_score: float = Field(0.55, ge=0, le=1)
     max_signals_per_cycle: int = Field(3, ge=1, le=20)
 
@@ -153,13 +167,57 @@ class ScannerCfg(Strict):
     @field_validator("spot_symbols", "futures_symbols")
     @classmethod
     def _sym(cls, v: list[str]):
-        out = []
-        for s in v:
-            s = s.strip().upper()
-            if not s.isalnum() or not s.endswith("USDT"):
-                raise ValueError(f"invalid symbol {s!r}: only USDT-quoted pairs are supported")
-            out.append(s)
-        return out
+        return clean_symbols(v)
+
+
+RESEARCH_TIMEFRAMES = ["15m", "1h", "4h", "1d"]
+
+
+class AutopilotCfg(Strict):
+    """Automated strategy / timeframe / market / parameter selection.
+
+    The promotion criteria themselves are fixed in code
+    (research/walkforward.py PROMOTION) and cannot be configured."""
+    # Scheduled walk-forward research and automatic (de)selection of deployments.
+    enabled: bool = True
+    research_interval_hours: float = Field(24, ge=1, le=24 * 30)
+    # Search space. Empty symbols = the scanner's spot + futures symbols.
+    timeframes: list[str] = ["15m", "1h", "4h", "1d"]
+    markets: list[Literal["spot", "futures"]] = ["spot", "futures"]
+    symbols: list[str] = []
+    # Most deployments active at once; the statistically strongest are kept.
+    max_deployments: int = Field(6, ge=1, le=20)
+    # Incubation: a candidate trades PAPER only until it has this many forward
+    # trades on data after the decision, over at least this many days.
+    incubation_min_trades: int = Field(10, ge=5, le=500)
+    incubation_days: float = Field(14, ge=7, le=365)
+    # Kill switch: retire when the forward drawdown (in R) exceeds this multiple
+    # of the worst out-of-sample drawdown, or results fall far below research.
+    kill_dd_multiple: float = Field(1.0, gt=0, le=5)
+    # A retired deployment cannot become a candidate again for this long.
+    cooldown_days: float = Field(30, ge=0, le=365)
+    monitor_interval_minutes: float = Field(60, ge=5, le=1440)
+    workers: int = Field(0, ge=0, le=64)   # research processes; 0 = automatic
+
+    @field_validator("timeframes")
+    @classmethod
+    def _tfs(cls, v: list[str]):
+        bad = [t for t in v if t not in RESEARCH_TIMEFRAMES]
+        if bad or not v:
+            raise ValueError(f"unsupported research timeframes {bad}; allowed {RESEARCH_TIMEFRAMES}")
+        return list(dict.fromkeys(v))
+
+    @field_validator("markets")
+    @classmethod
+    def _markets(cls, v: list[str]):
+        if not v:
+            raise ValueError("at least one market is required")
+        return list(dict.fromkeys(v))
+
+    @field_validator("symbols")
+    @classmethod
+    def _syms(cls, v: list[str]):
+        return list(dict.fromkeys(clean_symbols(v)))
 
 
 class ScheduleCfg(Strict):
@@ -187,6 +245,7 @@ SECTIONS: dict[str, type[BaseModel]] = {
     "execution": ExecutionCfg,
     "scanner": ScannerCfg,
     "automation": AutomationCfg,
+    "autopilot": AutopilotCfg,
 }
 
 
@@ -225,6 +284,8 @@ class ConfigStore:
     def execution(self) -> ExecutionCfg: return self._cache["execution"]
     @property
     def automation(self) -> AutomationCfg: return self._cache["automation"]
+    @property
+    def autopilot(self) -> AutopilotCfg: return self._cache["autopilot"]
     @property
     def strategies(self) -> dict[str, StrategyCfg]: return self._cache["strategies"]
 

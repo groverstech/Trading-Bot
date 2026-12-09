@@ -56,6 +56,9 @@ class Settings:
     session_idle_minutes: int = 120
     profile: str = ""
     cookie_secure: bool = False
+    # Historical klines for walk-forward research / the autopilot. Always real
+    # production public market data (testnet history is not the real market).
+    research_data_url: str = "https://data-api.binance.vision"
 
 
 def load_settings() -> Settings:
@@ -97,6 +100,7 @@ def load_settings() -> Settings:
         session_hours=int(_env("GROK_SESSION_HOURS", "12")),
         session_idle_minutes=int(_env("GROK_SESSION_IDLE_MINUTES", "120")),
         cookie_secure=_env("GROK_COOKIE_SECURE", "0") == "1",
+        research_data_url=_env("GROK_RESEARCH_DATA_URL", "https://data-api.binance.vision"),
         frontend_dist=Path(_env("GROK_FRONTEND_DIST", str(root / "frontend" / "dist"))),
         futures_data_is_testnet=__import__("grokbot.endpoints", fromlist=["is_testnet"]).is_testnet(futures_data),
     )
@@ -121,6 +125,11 @@ def validate(s: Settings) -> Settings:
     for name, url in (("GROK_SPOT_DATA_URL", ep.spot_data), ("GROK_FUTURES_DATA_URL", ep.futures_data)):
         if not (is_testnet(url) or require_quiet(url)):
             raise EndpointError(f"{name} = {url!r} is not a known Binance host")
+    # Autopilot research decides what may trade, so it must use real market prices (testnet klines are
+    # synthetic), under every profile. It reads public, unsigned klines only.
+    if not require_quiet(s.research_data_url):
+        raise EndpointError(f"GROK_RESEARCH_DATA_URL = {s.research_data_url!r} is not a known Binance production host "
+                            "(research needs real market prices)")
     return s
 
 

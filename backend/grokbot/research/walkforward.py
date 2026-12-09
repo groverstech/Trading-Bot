@@ -25,8 +25,15 @@ Design (decided before looking at results):
 
 PROMOTION CRITERIA (all required, per strategy x timeframe x cost scenario):
   OOS trades >= 60, OOS profit factor >= 1.20, OOS expectancy >= +0.05 R,
-  positive OOS net R in >= 60% of folds that traded, positive on >= 3 of 5
-  symbols, OOS max drawdown <= 10% at 0.5% risk per trade.
+  positive OOS net R in >= 60% of folds that traded, positive on >= 60% of
+  the symbols (3 of 5 for the original five-symbol study), OOS max drawdown
+  <= 10% at 0.5% risk per trade.
+
+Deployment (used by the autopilot): the parameters to trade NOW are chosen
+the same way as in every fold, on the most recent ``train`` window ending at
+the last closed bar (``deploy_params``), and are kept for one ``test``
+window before being chosen again. That is exactly the procedure whose
+out-of-sample results are reported here.
 """
 from __future__ import annotations
 
@@ -42,7 +49,7 @@ from ..strategy import indicators as ind
 from ..strategy.strategies import STRATEGIES, Ctx, Signal, apply_htf
 
 PROMOTION = {"min_trades": 60, "min_pf": 1.20, "min_expectancy_r": 0.05, "min_positive_fold_ratio": 0.60,
-             "min_positive_symbols": 3, "max_drawdown_pct": 10.0}
+             "min_positive_symbol_ratio": 0.60, "max_drawdown_pct": 10.0}
 
 GRIDS: dict[str, dict[str, list]] = {
     "momentum": {"rsi_long": [55, 60], "atr_stop": [1.5, 2.5], "rr": [2.0, 3.0]},
@@ -55,7 +62,25 @@ FIXED = {"momentum": {"rsi_len": 14}, "breakout": {"vol_mult": 1.5}, "trend": {}
          "volatility": {"expansion": 1.3}}
 
 # train / test window lengths in bars per timeframe
-WINDOWS = {"15m": (8640, 2880), "1h": (4320, 1440), "4h": (1080, 360)}
+WINDOWS = {"15m": (8640, 2880), "1h": (4320, 1440), "4h": (1080, 360), "1d": (365, 90)}
+RESEARCH_TIMEFRAMES = list(WINDOWS)
+
+
+def confirm_timeframes(tf: str) -> list[str]:
+    """Higher timeframes used for trend confirmation of an entry timeframe.
+    Research and the live scanner both use this, so they always agree."""
+    return [h for h in ("1h", "4h", "1d") if TF_SECONDS[h] > TF_SECONDS[tf]][:2]
+
+
+def scenario_for(name: str, fees=None) -> dict:
+    """Cost scenario, optionally with the configured fee rates (FeesCfg)."""
+    sc = dict(SCENARIOS[name])
+    if fees is not None and name != "nocost":
+        if name == "spot":
+            sc.update(taker=float(fees.spot_taker), maker=float(fees.spot_maker))
+        else:
+            sc.update(taker=float(fees.futures_taker), maker=float(fees.futures_maker))
+    return sc
 
 SCENARIOS = {
     "spot": {"taker": 0.001, "maker": 0.001, "allow_short": False, "funding_8h": 0.0, "tp_maker": True},
@@ -215,7 +240,7 @@ def metrics(trades: list[Trade], risk_pct: float = 0.5) -> dict:
     rs = [t.r for t in trades]
     if not rs:
         return {"trades": 0, "net_r": 0.0, "pf": None, "win_rate": None, "expectancy_r": None, "max_dd_pct": 0.0,
-                "return_pct": 0.0, "avg_cost_r": None}
+                "return_pct": 0.0, "avg_cost_r": None, "std_r": None, "max_dd_r": 0.0}
     wins, losses = [r for r in rs if r > 0], [r for r in rs if r <= 0]
     eq, peak, mdd = 1.0, 1.0, 0.0
     for t in sorted(trades, key=lambda t: t.entry_t):
@@ -225,7 +250,19 @@ def metrics(trades: list[Trade], risk_pct: float = 0.5) -> dict:
     gl = -sum(losses)
     return {"trades": len(rs), "net_r": float(sum(rs)), "pf": float(sum(wins) / gl) if gl > 0 else None,
             "win_rate": len(wins) / len(rs) * 100, "expectancy_r": float(np.mean(rs)), "max_dd_pct": float(mdd),
-            "return_pct": float((eq - 1) * 100), "avg_cost_r": float(np.mean([t.cost_r for t in trades]))}
+            "return_pct": float((eq - 1) * 100), "avg_cost_r": float(np.mean([t.cost_r for t in trades])),
+            "std_r": float(np.std(rs, ddof=1)) if len(rs) > 1 else None,
+            "max_dd_r": max_drawdown_r([t.r for t in sorted(trades, key=lambda t: t.entry_t)])}
+
+
+def max_drawdown_r(rs: list[float]) -> float:
+    """Largest peak-to-trough decline of cumulative R (independent of risk %)."""
+    cum = peak = mdd = 0.0
+    for r in rs:
+        cum += r
+        peak = max(peak, cum)
+        mdd = max(mdd, peak - cum)
+    return float(mdd)
 
 
 def breakeven_win_rate(trades: list[Trade]) -> float | None:
@@ -240,11 +277,14 @@ def breakeven_win_rate(trades: list[Trade]) -> float | None:
 
 # ---------------------------------------------------------------- walk-forward
 def walk_forward(data: dict[str, Candles], tf: str, strategy: str, scenario: str,
-                 min_train_trades: int = 10) -> dict:
-    """``data``: symbol -> Candles (same timeframe)."""
-    sc = SCENARIOS[scenario]
+                 min_train_trades: int = 10, sc: dict | None = None, min_score: float = 0.55,
+                 min_net_rr: float = 1.5) -> dict:
+    """``data``: symbol -> Candles (same timeframe). ``sc`` overrides the cost
+    scenario's rates (e.g. the configured fees); ``min_score`` / ``min_net_rr``
+    mirror the live scanner and Sizer gates."""
+    sc = sc or SCENARIOS[scenario]
     train, test = WINDOWS[tf]
-    confirm = [h for h in ("1h", "4h", "1d") if TF_SECONDS[h] > TF_SECONDS[tf]][:2]
+    confirm = confirm_timeframes(tf)
     # simulate every combo once per symbol over the full history
     per_combo: dict[int, list[Trade]] = {}
     signal_stats = {"signals": 0, "gated_rr": 0, "gated_score": 0, "gated_short": 0}
@@ -254,7 +294,8 @@ def walk_forward(data: dict[str, Candles], tf: str, strategy: str, scenario: str
         labels = regimes(c)
         ctx = Ctx(c)
         for k, p in enumerate(cs):
-            tr, st = simulate(c, strategy, p, sc, htf, ctx=ctx, labels=labels)
+            tr, st = simulate(c, strategy, p, sc, htf, min_score=min_score, min_net_rr=min_net_rr,
+                              ctx=ctx, labels=labels)
             per_combo.setdefault(k, []).extend(tr)
             if k == 0:
                 for kk in signal_stats:
@@ -289,14 +330,22 @@ def walk_forward(data: dict[str, Candles], tf: str, strategy: str, scenario: str
     traded = [f for f in folds if f["oos"]["trades"] > 0]
     pos_folds = sum(1 for f in traded if f["oos"]["net_r"] > 0)
     pos_syms = sum(1 for v in by_sym.values() if v["trades"] and v["net_r"] > 0)
+    need_syms = max(1, math.ceil(PROMOTION["min_positive_symbol_ratio"] * len(data) - 1e-9))
     checks = {
         "min_trades": m["trades"] >= PROMOTION["min_trades"],
         "min_pf": (m["pf"] or 0) >= PROMOTION["min_pf"],
         "min_expectancy_r": (m["expectancy_r"] or -1) >= PROMOTION["min_expectancy_r"],
         "positive_folds": bool(traded) and pos_folds / len(traded) >= PROMOTION["min_positive_fold_ratio"],
-        "positive_symbols": pos_syms >= PROMOTION["min_positive_symbols"],
+        "positive_symbols": pos_syms >= need_syms,
         "max_drawdown": m["max_dd_pct"] <= PROMOTION["max_drawdown_pct"],
     }
+    # Parameters to deploy now: chosen exactly like a fold's, on the latest train window.
+    live_end = t_end + bar_ms
+    deploy_k, deploy_score = None, -math.inf
+    for k, trades in per_combo.items():
+        ins = [t for t in trades if live_end - train * bar_ms <= t.entry_t < live_end]
+        if len(ins) >= min_train_trades and sum(t.r for t in ins) > deploy_score:
+            deploy_k, deploy_score = k, sum(t.r for t in ins)
     # in-sample (all combos, full history) to expose the in-sample vs OOS gap
     best_is = max((metrics(v) for v in per_combo.values()), key=lambda x: x["net_r"], default=metrics([]))
     default_trades = per_combo[0]
@@ -310,14 +359,37 @@ def walk_forward(data: dict[str, Candles], tf: str, strategy: str, scenario: str
         "confirm_timeframes": confirm, "folds": folds, "oos": m, "oos_by_symbol": by_sym,
         "oos_by_regime": by_regime, "oos_by_volatility": by_vol, "oos_by_direction": by_dir,
         "positive_folds": f"{pos_folds}/{len(traded)}", "positive_symbols": pos_syms,
+        "positive_symbols_required": need_syms, "n_symbols": len(data),
         "breakeven_win_rate": breakeven_win_rate(oos), "best_in_sample": best_is,
         "signal_funnel_first_combo": signal_stats, "default_combo_all_history": metrics(default_trades),
         "checks": checks, "promote": all(checks.values()),
         "concentration": {"top_symbol": top_sym, "top_symbol_net_r": by_sym[top_sym]["net_r"] if top_sym else None,
                           "net_r_excluding_top": tot - (by_sym[top_sym]["net_r"] if top_sym else 0)},
         "latest_params": next((f["params"] for f in reversed(folds) if f["params"]), None),
+        "deploy_params": cs[deploy_k] if deploy_k is not None else None,
+        "deploy_train_net_r": deploy_score if deploy_k is not None else None,
+        "data_end_ms": live_end, "train_bars": train, "test_bars": test,
         "trades_per_1000_bars": m["trades"] / max(1, sum(len(c) for c in data.values())) * 1000,
     }
+
+
+def forward_trades(data: dict[str, Candles], tf: str, strategy: str, params: dict, sc: dict, since_ms: int,
+                   min_score: float = 0.55, min_net_rr: float = 1.5) -> list[dict]:
+    """Closed trades a deployment would have taken with ``params`` whose entry
+    is at or after ``since_ms``: the forward (post-decision) record. Uses the
+    same simulator, gates and costs as the walk-forward study."""
+    out = []
+    confirm = confirm_timeframes(tf)
+    for sym, c in data.items():
+        if not len(c) or int(c.open_time[-1]) < since_ms:
+            continue
+        htf = {h: htf_trend_series(c, h) for h in confirm}
+        trades, _ = simulate(c, strategy, params, sc, htf, min_score=min_score, min_net_rr=min_net_rr)
+        for t in trades:
+            if t.entry_t >= since_ms and t.reason != "open_at_end":
+                out.append({"symbol": sym, "entry_t": int(t.entry_t), "exit_t": int(c.open_time[t.exit_i]),
+                            "direction": t.direction, "r": round(float(t.r), 4), "reason": t.reason})
+    return sorted(out, key=lambda t: t["entry_t"])
 
 
 async def fetch_history(adapter, symbol: str, tf: str, bars: int) -> Candles:

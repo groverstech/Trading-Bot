@@ -68,7 +68,9 @@ class Orchestrator:
         return s.start_utc <= hm <= s.end_utc if s.start_utc <= s.end_utc else (hm >= s.start_utc or hm <= s.end_utc)
 
     # ------------------------------------------------------------- lifecycle
-    async def start(self) -> None:
+    async def start(self, autopilot: bool = False) -> None:
+        """Start the background loops. ``autopilot``: also run scheduled research
+        (the terminal server only; validation harnesses leave it off)."""
         c = self.c
         c.md.set_symbols(c.cfg.scanner.spot_symbols, c.cfg.scanner.futures_symbols)
         await c.fx.refresh()
@@ -88,6 +90,8 @@ class Orchestrator:
             asyncio.create_task(self._scanner_loop(), name="scanner"),
             asyncio.create_task(self._monitor_loop(), name="monitor"),
         ]
+        if autopilot:
+            self.tasks.append(asyncio.create_task(c.autopilot.loop(self.stop_event), name="autopilot"))
 
     async def stop(self) -> None:
         self.stop_event.set()

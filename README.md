@@ -3,6 +3,8 @@
 Autonomous six-agent cryptocurrency trading terminal for **Binance Spot + USDⓈ-M Futures**.
 Configured capital: **₹50,000** (converted to USDT at a live USD/INR rate).
 Default mode: **PAPER**. Live trading is disabled until you complete an explicit, audited activation workflow.
+The **autopilot** chooses the strategy, timeframe, market, parameters and symbols automatically. It deploys only what passes
+walk-forward validation after costs and then incubation (`docs/AUTOPILOT.md`).
 
 ```
 SCANNER → RUG CHECK → SIZER → CENTRAL RISK → EXECUTOR → LOGGER → EQUITY
@@ -14,7 +16,7 @@ SCANNER → RUG CHECK → SIZER → CENTRAL RISK → EXECUTOR → LOGGER → EQU
 # backend (Python ≥ 3.11)
 cd backend
 pip install -r requirements.txt
-python -m pytest -q                      # 110 tests (78 marked "safety")
+python -m pytest -q                      # 132 tests (86 marked "safety")
 
 # frontend
 cd ../frontend
@@ -33,7 +35,7 @@ For frontend development, run `npm run dev` in `frontend/`. It proxies `/api` an
 | Command | Purpose |
 |---|---|
 | `python -m grokbot` | Run the terminal (API + UI + agents) |
-| `python -m grokbot.research [--apply]` | Walk-forward strategy research. `--apply` records promotion decisions; this is the only way a strategy can trade on testnet/live. Report: `docs/strategy_report.md` |
+| `python -m grokbot.research [--apply] [--symbols ...] [--timeframes ...]` | Walk-forward strategy research from the command line. The running terminal's autopilot does this automatically. `--apply` feeds the results into the autopilot lifecycle: passing configurations become paper candidates, which must pass incubation before they can trade on testnet/live. Report: `docs/strategy_report.md` |
 | `python -m grokbot.testnet_validate --market both [--pipeline]` | Binance **testnet** validation with recorded exchange responses. See `docs/TESTNET.md` |
 | `python -m grokbot.audit [--mode paper]` | Independent recomputation of balances, fees, margin, liquidation and P&L from fills and the ledger |
 | `python -m grokbot.paper_report` | Paper-session evidence report from the database |
@@ -45,6 +47,7 @@ For frontend development, run `npm run dev` in `frontend/`. It proxies `/api` an
 ### Documentation
 
 * `docs/TESTNET.md`: testnet status and local procedure. `docs/testnet_report.md`: latest harness output.
+* `docs/AUTOPILOT.md`: automatic strategy, timeframe, market and parameter selection: rules, lifecycle and controls. `docs/autopilot_report.md`: tables from the first real run.
 * `docs/STRATEGY_RESEARCH.md`: why the strategies underperform. `docs/strategy_report.md`: full walk-forward tables.
 * `docs/paper_session_report.md`: end-to-end paper-trading evidence.
 * `docs/AUDIT.md`: financial and security audit.
@@ -62,6 +65,7 @@ For frontend development, run `npm run dev` in `frontend/`. It proxies `/api` an
 | `GROK_HOST` / `GROK_PORT` | `127.0.0.1` / `8800` | Bind address. Put TLS + firewall in front if not localhost |
 | `GROK_ALLOW_LIVE` | `0` | Deployment-level kill switch. Live trading is impossible unless `1` |
 | `GROK_SPOT_DATA_URL` | `https://data-api.binance.vision` | Spot public market data (official market-data-only mirror) |
+| `GROK_RESEARCH_DATA_URL` | `https://data-api.binance.vision` | Production klines for autopilot research and forward tests (always production data, also under the testnet profile) |
 | `GROK_FUTURES_DATA_URL` | `https://fapi.binance.com` | Futures public market data |
 | `GROK_SPOT_TESTNET_URL` / `GROK_FUTURES_TESTNET_URL` | `testnet.binance.vision` / `testnet.binancefuture.com` | Test environments |
 | `GROK_SPOT_LIVE_URL` / `GROK_FUTURES_LIVE_URL` | `api.binance.com` / `fapi.binance.com` | Live trading |
@@ -72,12 +76,23 @@ For frontend development, run `npm run dev` in `frontend/`. It proxies `/api` an
 | `GROK_SESSION_IDLE_MINUTES` | `120` | Session idle timeout |
 | `GROK_COOKIE_SECURE` | `0` | `1` forces the Secure cookie flag (behind a TLS reverse proxy) |
 
+## Autopilot
+
+The autopilot makes the bot fully automated: it decides what is worth trading.
+
+1. **Research.** Every 24 h, and on demand, it refreshes Binance history and walk-forward tests every enabled strategy on 15m, 1h, 4h and 1d, for spot and futures. That is 40 configurations by default, tested with your fees and the live scanner's filters, in background processes.
+2. **Select.** A strategy × timeframe × market is deployed only if it passes every fixed out-of-sample criterion. Its parameters are chosen on the latest training window and refreshed once per test window. At most 6 deployments run at once, strongest first.
+3. **Incubate.** A new deployment is a *candidate* that trades in **paper only**. After ≥ 10 forward trades over ≥ 14 days whose results agree with the research, it is *promoted* and may trade on testnet. Live trading still requires the live activation workflow.
+4. **Protect.** A kill switch retires a deployment when its drawdown exceeds its worst research drawdown, or when its results fall far below research. Failing two research runs in a row also retires it.
+
+Promotion can't be forced or loosened from the UI or API. If nothing passes, nothing is deployed. On the first real run (2026-12-09, 9 symbols, 40 configurations) **nothing passed**. The closest were daily-timeframe configurations. Details and limits: `docs/AUTOPILOT.md`.
+
 ## Architecture
 
 ```
 backend/grokbot/
   settings.py          deployment settings (env)
-  config_store.py      validated, audited runtime config (risk, capital, strategies, scanner, automation)
+  config_store.py      validated, audited runtime config (risk, capital, strategies, scanner, automation, autopilot)
   db.py                SQLite (WAL, synchronous=FULL): trades, events, orders, fills, positions, ledger, ...
   security.py          Fernet credential vault, scrypt password, sessions, HMAC approval tokens, rate limiter
   state.py             mode / running / halt / incidents / live-authorization workflow
@@ -90,6 +105,8 @@ backend/grokbot/
   market/data.py       ticker/book/mark/funding polling, closed-candle-only kline cache, staleness tracking
   market/fx.py         USD/INR
   strategy/            indicators (causal), 5 strategies, backtester
+  research/            walk-forward study (fixed promotion criteria), incremental history cache, report
+  autopilot.py         scheduled research, deployment lifecycle (candidate → promoted → retired), kill switch
   agents/              scanner, rugcheck, sizer, executor, logger, equity
   risk.py              central risk engine and authorization tokens
   portfolio.py         ledger-based accounting (Spot / Futures / Reserve; per mode)
@@ -103,7 +120,7 @@ frontend/              React + TypeScript + lightweight-charts terminal UI
 
 | Agent | Does | Key safeguards |
 |---|---|---|
-| **Scanner** | Scans configured Spot/Futures pairs on entry timeframes (1m–1d) with higher-TF trend confirmation. Runs the enabled strategies and ranks signals | Closed candles only. Records explicit no-trade decisions. Never fabricates signals |
+| **Scanner** | Trades the autopilot's deployments: each validated strategy runs on its own timeframe and market with its walk-forward parameters and the research's higher-TF confirmation. In paper, the optional research mode adds unvalidated strategies on the configured timeframes | Closed candles only. Records explicit no-trade decisions. Never fabricates signals. Testnet/live trade promoted deployments only |
 | **Rug Check** | Exchange status, data freshness, 24h liquidity, spread, depth within ±band vs. order size, book imbalance, abnormal candle/24h move, volume z-score, candle continuity. Futures: funding (level and adverse cost), mark/last deviation, open interest, liquidation buffer | Every check is persisted with value, limit and reason |
 | **Sizer** | Deterministic Decimal sizing: risk budget ÷ (stop distance + fees + slippage), volatility factor, correlation factor, caps, exchange rounding, leverage/margin, liquidation estimate, net R:R | No AI involvement. Rejects below exchange minimums |
 | **Executor** | Market entries, exchange-side SL/TP, position monitor, exits, funding, reconciliation | Needs a valid HMAC risk token. Compare-and-set stage transition. Deterministic client order IDs. Never resubmits ambiguous orders |
@@ -151,7 +168,8 @@ Authorization is revoked on restart, on credential change, on a risk-config chan
 ## Known limitations / outstanding work
 
 * **Testnet:** signed order flows have not yet run against Binance's testnets. No testnet keys were available, and the Spot testnet is geo-blocked (HTTP 451) from the development container; the Futures testnet is reachable and its unauthenticated steps pass. The harness is ready and tested against the mock exchange. Run it locally: `docs/TESTNET.md`.
-* **No strategy is promoted** for automated testnet/live trading; none met the walk-forward criteria after costs (`docs/STRATEGY_RESEARCH.md`). Paper research mode (paper only, off by default) lets unpromoted strategies forward-test.
+* **Nothing is deployed yet.** The autopilot's first real run found no strategy × timeframe × market that meets the walk-forward criteria after costs (`docs/AUTOPILOT.md`, `docs/STRATEGY_RESEARCH.md`). It re-tests daily and deploys automatically when something passes. Paper research mode (paper only, off by default) lets unvalidated strategies forward-test.
+* Autopilot research uses Spot klines for both markets. The futures scenario adds futures fees, shorting and an approximate funding cost, but not the basis or actual funding rates.
 * Spot user data is reconciled by REST polling. The Futures user-data stream is used, but only as a trigger for REST reconciliation.
 * Paper limit fills use a conservative model: the price must trade through the order, and queue position is ignored.
 * The liquidation estimate uses a fixed 0.5% maintenance rate. Binance's figure is authoritative, and some altcoin tiers are higher (`docs/AUDIT.md` F2).

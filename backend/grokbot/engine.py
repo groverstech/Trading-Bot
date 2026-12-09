@@ -50,7 +50,8 @@ class Engine:
         from .market.streams import MarketStreams
         self.streams = MarketStreams(
             self.md, ep.spot_ws, ep.futures_ws,
-            lambda: list(dict.fromkeys(self.cfg.scanner.timeframes + self.cfg.scanner.confirm_timeframes))) \
+            lambda: list(dict.fromkeys(self.cfg.scanner.timeframes + self.cfg.scanner.confirm_timeframes
+                                       + self.autopilot.stream_timeframes()))) \
             if s.enable_streams else None
         self.user_stream = None
         self.pf = Portfolio(self.db, self.md, self.cfg, self.fx)
@@ -60,7 +61,10 @@ class Engine:
         self.risk.balance_fn = self._cached_balances
         self._bal_cache: dict[str, tuple[float, dict]] = {}
         self.logger = LoggerAgent(self.db, self.bus, lambda: self.state.mode)
-        self.scanner = ScannerAgent(self.logger, self.md, self.cfg, lambda: self.state.mode)
+        self.scanner = ScannerAgent(self.logger, self.md, self.cfg, lambda: self.state.mode,
+                                    lambda mode: self.autopilot.store.for_mode(mode))
+        from .autopilot import Autopilot
+        self.autopilot = Autopilot(self)
         self.rugcheck = RugCheckAgent(self.logger, self.md, self.cfg)
         self.sizer = SizerAgent(self.logger, self.md, self.cfg, self.pf)
         self.orch = Orchestrator(self)
@@ -248,6 +252,7 @@ class Engine:
 
     async def close(self) -> None:
         await self.orch.stop()
+        await self.autopilot.close()
         for c in [self.spot_data, self.futures_data, *self._trade_clients.values()]:
             await c.close()
         self.db.close()

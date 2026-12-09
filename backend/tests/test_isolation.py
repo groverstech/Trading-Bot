@@ -11,7 +11,7 @@ def _env(monkeypatch, tmp_path, **kv):
     monkeypatch.setenv("GROK_DATA_DIR", str(tmp_path))
     for k in ("GROK_PROFILE", "GROK_ALLOW_LIVE", "GROK_SPOT_TESTNET_URL", "GROK_FUTURES_TESTNET_URL",
               "GROK_SPOT_DATA_URL", "GROK_FUTURES_DATA_URL", "GROK_SPOT_WS_URL", "GROK_FUTURES_WS_URL",
-              "GROK_SPOT_LIVE_URL", "GROK_FUTURES_LIVE_URL"):
+              "GROK_SPOT_LIVE_URL", "GROK_FUTURES_LIVE_URL", "GROK_RESEARCH_DATA_URL"):
         monkeypatch.delenv(k, raising=False)
     for k, v in kv.items():
         monkeypatch.setenv(k, v)
@@ -40,6 +40,16 @@ def test_testnet_profile_isolates_all_market_data(monkeypatch, tmp_path):
                                        ep.spot_testnet, ep.futures_testnet))
     _env(monkeypatch, tmp_path, GROK_PROFILE="testnet", GROK_SPOT_DATA_URL="https://data-api.binance.vision")
     with pytest.raises(EndpointError):
+        load_settings()
+
+
+@pytest.mark.safety
+def test_autopilot_research_always_uses_production_market_data(monkeypatch, tmp_path):
+    from grokbot.endpoints import is_production
+    _env(monkeypatch, tmp_path, GROK_PROFILE="testnet")
+    assert is_production(load_settings().research_data_url)        # real prices even under the testnet profile
+    _env(monkeypatch, tmp_path, GROK_RESEARCH_DATA_URL="https://testnet.binance.vision")
+    with pytest.raises(EndpointError, match="RESEARCH"):
         load_settings()
 
 

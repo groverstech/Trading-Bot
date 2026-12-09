@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { duration, inr, num } from "../fmt";
-import type { Snapshot } from "../types";
+import type { AutopilotSummary, Snapshot } from "../types";
 import { ConfirmModal } from "./ui";
 
 export type Page = "terminal" | "analytics" | "strategies" | "logs" | "settings" | "live";
@@ -15,6 +15,22 @@ function FeedBadge({ label, f }: { label: string; f?: Snapshot["feed"]["spot"] }
       <span className="dot" />{label}<b>{st}</b>
     </span>
   );
+}
+
+/** Autopilot status as a small badge on the Strategies tab (the header has no room for another pill). */
+function autoBadge(ap?: AutopilotSummary): { text: string; title: string; cls: string } | null {
+  if (!ap) return null;
+  const p = ap.progress ?? {};
+  const n = ap.promoted + ap.candidate;
+  if (!ap.enabled) return { text: "off", cls: "off", title: "Autopilot off: selection frozen, kill switch still active" };
+  if (ap.running === "research") return { text: p.total ? `${Math.floor((100 * (p.done ?? 0)) / p.total)}%` : "…", cls: "busy",
+    title: `Autopilot research running: ${p.stage ?? ""} ${p.done ?? 0}/${p.total ?? "?"}` };
+  if (n) return { text: String(n), cls: ap.promoted ? "ok" : "inc",
+    title: `Autopilot: ${ap.promoted} promoted (may trade testnet/live) · ${ap.candidate} incubating (paper forward test only)` };
+  if (ap.last_run?.status === "error") return { text: "!", cls: "warn", title: "Autopilot: the last research run failed; it is retried automatically" };
+  if (ap.last_run?.status === "ok") return { text: "0", cls: "none",
+    title: "Autopilot: no strategy × timeframe × market passes walk-forward validation, so nothing is deployed" };
+  return { text: "…", cls: "none", title: "Autopilot: first research run pending" };
 }
 
 export function Header({ snap, page, setPage, connected, toast }: {
@@ -31,6 +47,7 @@ export function Header({ snap, page, setPage, connected, toast }: {
   const halted = sys?.halt?.halted;
   const mode = sys?.mode ?? "paper";
   const sessionSecs = sys?.session_started ? Date.now() / 1000 - sys.session_started : null;
+  const badge = autoBadge(snap?.autopilot);
 
   const run = async (path: string, label: string) => {
     try { await api.post(path); toast(label); } catch (e) { toast((e as Error).message, true); }
@@ -44,8 +61,9 @@ export function Header({ snap, page, setPage, connected, toast }: {
       </div>
       <nav className="nav">
         {PAGES.map(([x, icon]) => (
-          <button key={x} className={page === x ? "active" : ""} onClick={() => setPage(x)}>
+          <button key={x} className={page === x ? "active" : ""} onClick={() => setPage(x)} title={x === "strategies" ? badge?.title : undefined}>
             <span className="nav-i">{icon}</span><span className="nav-t">{x}</span>
+            {x === "strategies" && badge && <span className={`nav-badge ${badge.cls}`}>{badge.text}</span>}
           </button>
         ))}
       </nav>

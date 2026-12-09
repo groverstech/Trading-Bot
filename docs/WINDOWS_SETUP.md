@@ -26,7 +26,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt -c constraints.txt   # pinned to the verified versions
 
 $env:PYTHONUTF8 = "1"
-python -m pytest -q                               # expect: "110 passed" (takes ~3 minutes)
+python -m pytest -q                               # expect: "132 passed" (takes ~3 minutes)
 ```
 If the repository is private, `git clone` opens a GitHub sign-in window. That is Git's own credential manager; it has nothing to do with Binance keys.
 

@@ -127,6 +127,16 @@ export interface FeedStatus {
   stream: { connected: boolean; messages: number; reconnects: number; lag_ms: number; last_error: string; streams: number; last_msg_age: number | null } | null;
 }
 
+export interface AutopilotSummary {
+  enabled: boolean;
+  running: "research" | "monitor" | null;
+  progress: { stage?: string; done?: number; total?: number; started?: number };
+  candidate: number;
+  promoted: number;
+  next_research_at: number | null;
+  last_run: { id: number; status: "running" | "ok" | "error"; started_at: number; finished_at: number | null } | null;
+}
+
 export interface Snapshot {
   ts: number;
   feed: { spot: FeedStatus; futures: FeedStatus; user_stream?: { connected: boolean; messages: number; last_error: string } };
@@ -171,4 +181,5 @@ export interface Snapshot {
     health: Record<string, { connected: boolean; latency_ms: number; used_weight: number; weight_limit: number; last_error_msg: string }>;
   };
   watchlist: Ticker[];
+  autopilot?: AutopilotSummary;
 }

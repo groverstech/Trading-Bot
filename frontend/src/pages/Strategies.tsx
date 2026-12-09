@@ -2,13 +2,16 @@ import { AreaSeries, ColorType, createChart, type UTCTimestamp } from "lightweig
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { Panel } from "../components/ui";
-import { num, pct, pnlClass, spct } from "../fmt";
+import { datetime, num, pct, pnlClass, spct } from "../fmt";
+import type { AutopilotSummary } from "../types";
+import { Autopilot } from "./Autopilot";
 
-type Strat = { info: string; enabled: boolean; params: Record<string, number> };
+type Deployment = { id: string; timeframe: string; market: string; status: "candidate" | "promoted"; params: Record<string, number> };
+type Strat = { info: string; enabled: boolean; params: Record<string, number>; promoted?: boolean; deployments?: Deployment[] };
 type BT = Record<string, any>;
 const COLORS = ["#21e6ff", "#a875ff", "#ff9a3d", "#16e08a", "#ffd03a"];
 
-export function Strategies({ toast }: { toast: (m: string, e?: boolean) => void }) {
+export function Strategies({ live, toast }: { live?: AutopilotSummary; toast: (m: string, e?: boolean) => void }) {
   const [strats, setStrats] = useState<Record<string, Strat>>({});
   const [draft, setDraft] = useState<Record<string, Strat>>({});
   const [bt, setBt] = useState({ market: "spot", symbol: "BTCUSDT", timeframe: "1h", bars: 1500 });
@@ -17,12 +20,13 @@ export function Strategies({ toast }: { toast: (m: string, e?: boolean) => void 
   const [source, setSource] = useState("");
   const [busy, setBusy] = useState(false);
   const load = () => api.get<Record<string, Strat>>("/api/strategies").then((s) => { setStrats(s); setDraft(structuredClone(s)); });
-  useEffect(() => { load(); }, []);
+  const depKey = live ? `${live.candidate}|${live.promoted}|${live.last_run?.id}` : "";
+  useEffect(() => { load(); }, [depKey]);
 
   const save = async (name: string) => {
     try {
       await api.put("/api/config/strategies", { [name]: { enabled: draft[name].enabled, params: draft[name].params } });
-      // note: promotion can only be changed by walk-forward validation (python -m grokbot.research --apply)
+      // deployments (strategy x timeframe x market) are decided only by the autopilot's walk-forward validation
       toast(`${name} saved (audited)`); load();
     } catch (e) { toast((e as Error).message, true); }
   };
@@ -36,15 +40,21 @@ export function Strategies({ toast }: { toast: (m: string, e?: boolean) => void 
 
   return (
     <>
-      <Research />
+      <Autopilot live={live} toast={toast} />
+      <Research gen={live?.last_run?.finished_at} />
       <div className="grid-3" style={{ gridTemplateColumns: "repeat(5, minmax(0,1fr))" }}>
         {Object.entries(draft).map(([name, s]) => (
-          <Panel key={name} title={name} accent={(s as any).promoted ? "var(--green)" : "var(--orange)"}
-            right={<label className="check"><input type="checkbox" checked={s.enabled}
+          <Panel key={name} title={name} accent={s.promoted ? "var(--green)" : s.deployments?.length ? "var(--yellow)" : "var(--orange)"}
+            right={<label className="check" title="Disabled strategies are not researched and their deployments do not trade"><input type="checkbox" checked={s.enabled}
               onChange={(e) => setDraft({ ...draft, [name]: { ...s, enabled: e.target.checked } })} />enabled</label>}>
-            <div className={`mono ${(s as any).promoted ? "badge-promoted" : "badge-research"}`} style={{ fontSize: 9.5, fontWeight: 800, letterSpacing: ".12em", marginBottom: 6 }}>
-              {(s as any).promoted ? "● PROMOTED · may trade testnet/live" : "● RESEARCH ONLY · not validated for automated trading"}</div>
+            <div className="mono" style={{ fontSize: 9.5, fontWeight: 800, letterSpacing: ".12em", marginBottom: 6 }}>
+              {s.deployments?.length ? s.deployments.map((d) => (
+                <div key={d.id} className={d.status === "promoted" ? "badge-promoted" : "warn"}
+                  title={Object.entries(d.params).map(([k, v]) => `${k}=${v}`).join(" · ")}>
+                  ● {d.status === "promoted" ? "PROMOTED" : "INCUBATING"} · {d.timeframe} {d.market}</div>))
+                : <div className="badge-research">● NOT DEPLOYED · no validated timeframe/market</div>}</div>
             <div className="note" style={{ minHeight: 48 }}>{s.info}</div>
+            <div className="note dim" style={{ marginTop: 4 }}>Parameters below are used only by paper research mode. Deployments use the parameters walk-forward chose (hover a badge).</div>
             <div className="col" style={{ gap: 6, marginTop: 8 }}>
               {Object.entries(s.params).map(([k, v]) => (
                 <div key={k} className="row"><span className="muted mono grow" style={{ fontSize: 10.5 }}>{k}</span>
@@ -76,7 +86,8 @@ export function Strategies({ toast }: { toast: (m: string, e?: boolean) => void 
         </div>
         <div className="note" style={{ marginTop: 8 }}>
           Signals use closed candles only; entries fill at the <b>next bar open</b>; when a bar touches both stop and target the
-          <b> stop is assumed first</b>; taker fees and slippage are charged on both sides; no higher-timeframe filter.
+          <b> stop is assumed first</b>; taker fees and slippage are charged on both sides; no higher-timeframe filter. This is a quick
+          single-symbol check: the autopilot decides with multi-symbol walk-forward validation, not with this backtest.
           Results are hypothetical. Historical profitability does not imply future profitability.
         </div>
       </Panel>
@@ -124,25 +135,33 @@ function BtChart({ results }: { results: BT[] }) {
 
 
 type RRow = { strategy: string; timeframe: string; scenario: string; promote: boolean; positive_folds: string; positive_symbols: number;
+  positive_symbols_required?: number; n_symbols?: number;
   breakeven_win_rate: number | null; checks: Record<string, boolean>;
   oos: { trades: number; pf: number | null; expectancy_r: number | null; net_r: number; win_rate: number | null; max_dd_pct: number };
   concentration?: { top_symbol: string; top_symbol_net_r: number; net_r_excluding_top: number } };
 
-function Research() {
+const TF_ORDER = ["1m", "5m", "15m", "1h", "4h", "1d"];
+
+function Research({ gen }: { gen?: number | null }) {
   const [d, setD] = useState<{ available: boolean; generated?: number; rows?: RRow[]; criteria?: Record<string, number>;
-    paper_research_mode?: boolean; how?: string } | null>(null);
+    paper_research_mode?: boolean; how?: string; source?: string; symbols?: string[];
+    deployments?: { id: string; status: string }[] } | null>(null);
   const [scn, setScn] = useState("futures");
-  useEffect(() => { api.get<typeof d>("/api/research").then(setD).catch(() => {}); }, []);
+  useEffect(() => { api.get<typeof d>("/api/research").then(setD).catch(() => {}); }, [gen]);
   if (!d) return null;
   if (!d.available) return <Panel title="Walk-forward validation"><div className="note">No walk-forward results yet. Run <b>{d.how}</b>.</div></Panel>;
-  const rows = (d.rows ?? []).filter((r) => r.scenario === scn).sort((a, b) => (a.strategy + a.timeframe).localeCompare(b.strategy + b.timeframe));
+  const rows = (d.rows ?? []).filter((r) => r.scenario === scn)
+    .sort((a, b) => a.strategy.localeCompare(b.strategy) || TF_ORDER.indexOf(a.timeframe) - TF_ORDER.indexOf(b.timeframe));
   const c = d.criteria!;
+  const deployed = Object.fromEntries((d.deployments ?? []).map((x) => [x.id, x.status]));
+  const symRatio = c.min_positive_symbol_ratio ?? (c.min_positive_symbols ? c.min_positive_symbols / 5 : 0.6);
   return (
-    <Panel title="Walk-forward validation · out-of-sample, after costs" accent="var(--yellow)" flush
+    <Panel title={`Walk-forward validation · out-of-sample, after costs · ${d.source === "autopilot" ? "autopilot" : "CLI"} run ${datetime(d.generated)}`} accent="var(--yellow)" flush
       right={<div className="seg">{["futures", "spot", "nocost"].map((x) => <button key={x} className={scn === x ? "active" : ""} onClick={() => setScn(x)}>{x}</button>)}</div>}>
       <div className="note" style={{ padding: "8px 12px" }}>
-        Promotion requires: ≥{c.min_trades} OOS trades · PF ≥ {c.min_pf} · expectancy ≥ {c.min_expectancy_r}R · ≥{c.min_positive_fold_ratio * 100}% positive folds ·
-        ≥{c.min_positive_symbols}/5 positive symbols · max DD ≤ {c.max_drawdown_pct}%. Only promoted strategies can trade on testnet/live.
+        A configuration passes with: ≥{c.min_trades} OOS trades · PF ≥ {c.min_pf} · expectancy ≥ {c.min_expectancy_r}R · ≥{Math.round(c.min_positive_fold_ratio * 100)}% positive folds ·
+        ≥{Math.round(symRatio * 100)}% positive symbols · max DD ≤ {c.max_drawdown_pct}%. Passing configurations become autopilot candidates (paper forward test);
+        only deployments promoted after incubation can trade on testnet/live.
         {d.paper_research_mode ? <span className="warn"> Paper research mode is ON: unpromoted strategies may forward-test in PAPER only.</span> : null}
         {scn === "nocost" && <b className="warn"> Diagnostic scenario without fees: never promotable.</b>}
       </div>
@@ -155,10 +174,11 @@ function Research() {
             <td>{r.strategy}</td><td>{r.timeframe}</td><td className="r">{r.oos.trades}</td><td className="r">{num(r.oos.win_rate, 1)}</td>
             <td className="r muted">{num(r.breakeven_win_rate, 1)}</td><td className="r">{num(r.oos.pf)}</td>
             <td className={`r ${pnlClass(r.oos.expectancy_r)}`}>{num(r.oos.expectancy_r, 3)}</td><td className={`r ${pnlClass(r.oos.net_r)}`}>{num(r.oos.net_r, 1)}</td>
-            <td className="r">{pct(r.oos.max_dd_pct, 1)}</td><td className="r">{r.positive_folds}</td><td className="r">{r.positive_symbols}/5</td>
+            <td className="r">{pct(r.oos.max_dd_pct, 1)}</td><td className="r">{r.positive_folds}</td><td className="r">{r.positive_symbols}/{r.n_symbols ?? 5}</td>
             <td className="muted">{r.concentration ? `${r.concentration.top_symbol.replace("USDT", "")} ${num(r.concentration.top_symbol_net_r, 1)}R (rest ${num(r.concentration.net_r_excluding_top, 1)}R)` : "—"}</td>
             <td className="neg" style={{ whiteSpace: "normal", maxWidth: 260 }}>{failed.join(", ") || "—"}</td>
-            <td className={`promote ${r.promote && r.scenario !== "nocost" ? "pos" : "neg"}`}>{r.promote && r.scenario !== "nocost" ? "PROMOTE" : "REJECT"}</td></tr>);
+            <td className={`promote ${r.promote && r.scenario !== "nocost" ? "pos" : "neg"}`}>{r.promote && r.scenario !== "nocost" ? "PASS" : "FAIL"}
+              {deployed[`${r.strategy}:${r.timeframe}:${r.scenario}`] && <span className="muted"> · {deployed[`${r.strategy}:${r.timeframe}:${r.scenario}`]}</span>}</td></tr>);
         })}</tbody></table></div>
     </Panel>
   );

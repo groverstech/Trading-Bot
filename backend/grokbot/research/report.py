@@ -14,12 +14,29 @@ def _d(ms):
     return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+def _need(pc: dict, n: int) -> int:
+    import math
+    return max(1, math.ceil(pc["min_positive_symbol_ratio"] * n - 1e-9))
+
+
+def _scenario_text(name: str, sc: dict) -> str:
+    if name == "nocost":
+        return "**nocost** (diagnostic only: zero fees, never promotable)"
+    fee = (f"{sc['taker'] * 100:.3g}% taker/maker" if sc["taker"] == sc["maker"]
+           else f"{sc['taker'] * 100:.3g}% taker / {sc['maker'] * 100:.3g}% maker")
+    fund = f", ≈{sc['funding_8h'] * 100:.3g}% funding per 8 h" if sc.get("funding_8h") else ""
+    return f"**{name}** ({fee}, {'long+short' if sc.get('allow_short') else 'long-only'}{fund})"
+
+
 def render(out: dict) -> str:
     res = out["results"]
     pc = out["promotion_criteria"]
+    scen = out.get("scenarios") or {}
+    used = list(dict.fromkeys(r["scenario"] for r in res)) or list(scen)
     L = ["# Strategy walk-forward report", "",
          f"Generated {dt.datetime.fromtimestamp(out['generated'], dt.timezone.utc):%Y-%m-%d %H:%M UTC} · "
          f"runtime {out['runtime_s']}s · symbols {', '.join(out['symbols'])} · source: Binance Spot public klines", ""]
+    n_sym = len(out["symbols"])
     any_r = res[0] if res else None
     if any_r:
         L.append("Data ranges (UTC): " + "; ".join(
@@ -29,49 +46,55 @@ def render(out: dict) -> str:
     L += ["## Method", "",
           "* Signals use closed candles only; entry at the next bar's open with 3 bps adverse slippage.",
           "* Mirrors the live pipeline: higher-timeframe confirmation (timeframes above the entry timeframe), "
-          "minimum score 0.55, and the Sizer gate (net reward:risk after fees and slippage ≥ 1.5).",
+          f"minimum score {out.get('min_score', 0.55)}, and the Sizer gate (net reward:risk after fees and slippage "
+          f"≥ {out.get('min_net_rr', 1.5)}).",
           "* Stop first when a bar touches both levels; stop fills at the stop or a worse gap-open.",
           "* Rolling walk-forward: parameters are selected on the train window only (max total net R, ≥ 10 trades) "
           "and scored on the next unseen test window. Windows (train/test bars): "
           + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in out["windows"].items()) + ".",
-          "* Cost scenarios: **spot** (0.10% taker/maker, long-only), **futures** (0.05% taker / 0.02% maker, "
-          "long+short, ≈0.01% funding per 8 h), **nocost** (diagnostic only: zero fees, never promotable).",
+          "* Cost scenarios: " + ", ".join(_scenario_text(n, scen[n]) for n in used if n in scen) + ".",
           "* Results are in R (1R = planned risk incl. costs). Equity statistics assume 0.5% risk per trade.", "",
           "**Promotion criteria (fixed before results were generated, all required):** "
           f"OOS trades ≥ {pc['min_trades']}, profit factor ≥ {pc['min_pf']}, expectancy ≥ {pc['min_expectancy_r']} R, "
           f"positive in ≥ {int(pc['min_positive_fold_ratio'] * 100)}% of traded folds, positive on ≥ "
-          f"{pc['min_positive_symbols']} of 5 symbols, max drawdown ≤ {pc['max_drawdown_pct']}%.", ""]
-    promoted = [r for r in res if r["promote"] and r["scenario"] != "nocost"]
+          f"{int(pc['min_positive_symbol_ratio'] * 100)}% of the symbols ({_need(pc, n_sym)} of {n_sym}), "
+          f"max drawdown ≤ {pc['max_drawdown_pct']}%.", ""]
+    passed = [r for r in res if r["promote"] and r["scenario"] != "nocost"]
     L += ["## Verdict", ""]
-    if promoted:
-        for r in promoted:
-            L.append(f"* **PROMOTED** {r['strategy']} {r['timeframe']} ({r['scenario']}): {r['oos']['trades']} OOS trades, "
+    if passed:
+        for r in passed:
+            L.append(f"* **PASSES** {r['strategy']} {r['timeframe']} ({r['scenario']}): {r['oos']['trades']} OOS trades, "
                      f"PF {_f(r['oos']['pf'])}, expectancy {_f(r['oos']['expectancy_r'], 3)} R")
+        L.append("* A passing configuration becomes an autopilot **candidate**: it forward-tests in paper only and can "
+                 "trade on testnet/live only after it passes incubation.")
     else:
-        L.append("* **No strategy/timeframe/cost combination met the promotion criteria.** All strategies remain "
-                 "available for research but are **disabled for automated testnet/live trading**.")
+        L.append("* **No strategy/timeframe/market combination met the promotion criteria. Nothing is deployed**: "
+                 "the autopilot trades none of these configurations on paper, testnet or live.")
     L.append("")
     L += ["## Out-of-sample results", "",
-          "| Strategy | TF | Scenario | OOS trades | Win % | Breakeven win % | PF | Expectancy R | Net R | Return % | Max DD % | +Folds | +Symbols | Promote |",
+          "| Strategy | TF | Scenario | OOS trades | Win % | Breakeven win % | PF | Expectancy R | Net R | Return % | Max DD % | +Folds | +Symbols | Pass |",
           "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:-:|"]
     for r in sorted(res, key=lambda r: (r["strategy"], r["timeframe"], r["scenario"])):
         o = r["oos"]
         L.append(f"| {r['strategy']} | {r['timeframe']} | {r['scenario']} | {o['trades']} | {_f(o['win_rate'], 1)} | "
                  f"{_f(r['breakeven_win_rate'], 1)} | {_f(o['pf'])} | {_f(o['expectancy_r'], 3)} | {_f(o['net_r'], 1)} | "
-                 f"{_f(o['return_pct'], 1)} | {_f(o['max_dd_pct'], 1)} | {r['positive_folds']} | {r['positive_symbols']}/5 | "
+                 f"{_f(o['return_pct'], 1)} | {_f(o['max_dd_pct'], 1)} | {r['positive_folds']} | {r['positive_symbols']}/{r.get('n_symbols', n_sym)} | "
                  f"{'✅' if r['promote'] and r['scenario'] != 'nocost' else '❌'} |")
-    L += ["", "## Cost drag (net R: nocost → futures → spot)", "",
-          "| Strategy | TF | nocost | futures | spot | avg cost per trade (R, spot) |", "|---|---|---:|---:|---:|---:|"]
     idx = {(r["strategy"], r["timeframe"], r["scenario"]): r for r in res}
+    cols = [sc for sc in ("nocost", "futures", "spot") if any(r["scenario"] == sc for r in res)]
+    L += ["", f"## Cost drag (net R: {' → '.join(cols)})", "",
+          "| Strategy | TF | " + " | ".join(cols) + " | avg cost per trade (R, spot) |",
+          "|---|---|" + "---:|" * (len(cols) + 1)]
     for st in out["grids"]:
         for tf in out["windows"]:
-            g = lambda sc: idx.get((st, tf, sc))
-            if not g("spot"):
+            g = lambda sc, k="net_r": (idx[(st, tf, sc)]["oos"][k] if (st, tf, sc) in idx else None)  # noqa: E731
+            if not any((st, tf, sc) in idx for sc in cols):
                 continue
-            L.append(f"| {st} | {tf} | {_f(g('nocost')['oos']['net_r'], 1)} | {_f(g('futures')['oos']['net_r'], 1)} | "
-                     f"{_f(g('spot')['oos']['net_r'], 1)} | {_f(g('spot')['oos']['avg_cost_r'], 3)} |")
+            L.append(f"| {st} | {tf} | " + " | ".join(_f(g(sc), 1) for sc in cols)
+                     + f" | {_f(g('spot', 'avg_cost_r'), 3)} |")
     L += ["", "## Signal funnel (first parameter set, all history, spot scenario)", "",
-          "| Strategy | TF | raw signals | blocked: spot long-only | blocked: score < 0.55 | blocked: net R:R < 1.5 |",
+          f"| Strategy | TF | raw signals | blocked: spot long-only | blocked: score < {out.get('min_score', 0.55)} | "
+          f"blocked: net R:R < {out.get('min_net_rr', 1.5)} |",
           "|---|---|---:|---:|---:|---:|"]
     for st in out["grids"]:
         for tf in out["windows"]:
@@ -122,6 +145,7 @@ def render(out: dict) -> str:
             r = idx.get((st, tf, "futures"))
             if r:
                 L.append(f"| {st} | {tf} | " + " | ".join(
-                    f"{_f(r['oos_by_symbol'][s]['net_r'], 1)} ({r['oos_by_symbol'][s]['trades']})" for s in out["symbols"]) + " |")
+                    (f"{_f(r['oos_by_symbol'][s]['net_r'], 1)} ({r['oos_by_symbol'][s]['trades']})" if s in r['oos_by_symbol']
+                     else "—") for s in out["symbols"]) + " |")
     L.append("")
     return "\n".join(L)

@@ -82,7 +82,7 @@ export default function App() {
           <>
             {page === "terminal" && <Terminal snap={snap} events={events} openTrade={setTrade} openAgent={setAgent} toast={toast} />}
             {page === "analytics" && <Analytics mode={snap.system.mode} />}
-            {page === "strategies" && <Strategies toast={toast} />}
+            {page === "strategies" && <Strategies live={snap.autopilot} toast={toast} />}
             {page === "logs" && <Logs openTrade={setTrade} />}
             {page === "settings" && <Settings snap={snap} toast={toast} />}
             {page === "live" && <Live snap={snap} toast={toast} />}

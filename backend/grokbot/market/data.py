@@ -96,6 +96,7 @@ class MarketData:
         self.symbols: dict[str, list[str]] = {"spot": [], "futures": []}
         self._klines: dict[tuple, Candles] = {}
         self._kline_locks: dict[tuple, asyncio.Lock] = {}
+        self._kline_depth: dict[tuple, int] = {}   # deepest history requested per (market, symbol, tf)
         self._oi: dict[str, tuple[float, float]] = {}
         self.errors: dict[str, str] = {"spot": "", "futures": ""}
         self._rules_loaded_at = 0.0
@@ -224,11 +225,17 @@ class MarketData:
         async with lock:
             c = self._klines.get(key)
             now_ms = int(time.time() * 1000)
-            # Refresh once the next candle has closed (plus 2 s settle time).
-            if c is None or len(c) < min(limit, 50) or now_ms > c.close_time[-1] + TF_SECONDS[tf] * 1000 + 2000:
-                raw = await self.adapters[market].klines(symbol, tf, limit=limit + 1)
+            depth = self._kline_depth.get(key, 0)
+            # Refresh once the next candle has closed (plus 2 s settle time), or when a
+            # caller needs a deeper history than is cached (indicators such as EMA200
+            # need several hundred bars to match research values).
+            if (c is None or len(c) < min(limit, 50) or limit > depth
+                    or now_ms > c.close_time[-1] + TF_SECONDS[tf] * 1000 + 2000):
+                depth = max(depth, limit)
+                raw = await self.adapters[market].klines(symbol, tf, limit=min(depth + 1, 1000))
                 c = Candles.from_raw(symbol, tf, raw, now_ms)
                 self._klines[key] = c
+                self._kline_depth[key] = depth
             return c
 
     async def depth(self, market: str, symbol: str, limit: int = 100) -> dict:
